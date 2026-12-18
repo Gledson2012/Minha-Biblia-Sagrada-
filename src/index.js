@@ -1,11 +1,12 @@
-require('dotenv').config();
+require('dotenv').config({ quiet: true });
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
 const swaggerUi = require('swagger-ui-express');
 const swaggerJsdoc = require('swagger-jsdoc');
-const { initDb, closeDb } = require('./database/init');
-const { logger, httpLogger, rateLimiter, cacheMiddleware } = require('./middleware');
-const { getBookIdByName } = require('./validator');
+const { initDb, closeDb, getDb } = require('./database/init');
+const { logger, httpLogger, rateLimiter, cacheMiddleware, closeCache } = require('./middleware');
 
 // Import routes
 const biblesRouter = require('./routes/bibles');
@@ -20,6 +21,9 @@ const searchRouter = require('./routes/search');
 const app = express();
 const PORT = process.env.PORT || 3000;
 const API_PREFIX = '/api/v1';
+
+// Trust reverse proxy headers (Vercel, Render, Fly.io, Docker/Nginx)
+app.set('trust proxy', 1);
 
 // Swagger configuration
 const swaggerOptions = {
@@ -75,17 +79,30 @@ const swaggerOptions = {
       { name: 'Health', description: 'Status do servidor' }
     ]
   },
-  apis: ['./src/routes/*.js']
+  apis: [
+    path.join(__dirname, 'routes/*.js'),
+    path.join(__dirname, 'index.js')
+  ]
 };
 
 const swaggerSpec = swaggerJsdoc(swaggerOptions);
 
-// Middleware
+// Security & core middlewares
+app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors());
 app.use(express.json());
 app.use(httpLogger);
 app.use(rateLimiter);
-app.use(cacheMiddleware(300));
+app.use(
+  cacheMiddleware(parseInt(process.env.CACHE_TTL, 10) || 300, {
+    exclude: [
+      `${API_PREFIX}/random-verse`,
+      `${API_PREFIX}/health`,
+      '/docs',
+      '/swagger.json'
+    ]
+  })
+);
 
 // Swagger UI
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
@@ -122,14 +139,19 @@ app.get('/swagger.json', (req, res) => {
  *                 version:
  *                   type: string
  *                 database:
- *                   type: string
+ *                   type: object
+ *                   properties:
+ *                     connected:
+ *                       type: boolean
+ *                     versesCount:
+ *                       type: integer
  */
 app.get(`${API_PREFIX}/health`, (req, res) => {
   try {
-    const { getDb } = require('./database/init');
     const db = getDb();
     const verseCount = db.prepare('SELECT COUNT(*) as count FROM verses').get();
 
+    res.set('Cache-Control', 'no-store');
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
@@ -190,6 +212,9 @@ app.use((req, res) => {
 // Error handler
 app.use((err, req, res, next) => {
   logger.error({ err }, 'Erro interno do servidor');
+  if (res.headersSent) {
+    return next(err);
+  }
   res.status(500).json({
     status: 'error',
     error: 'Erro interno do servidor'
@@ -199,27 +224,23 @@ app.use((err, req, res, next) => {
 // Initialize database and start server (apenas quando roda localmente, não no Vercel)
 if (require.main === module) {
   initDb();
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     logger.info({ port: PORT }, '📖 Bíblia Sagrada API rodando');
     logger.info({ docs: `http://localhost:${PORT}/docs` }, '📚 Documentação Swagger');
     logger.info({ health: `http://localhost:${PORT}${API_PREFIX}/health` }, '🏥 Health check');
   });
+
+  const shutdown = (signal) => {
+    logger.info(`${signal} recebido, fechando o servidor...`);
+    server.close(() => {
+      closeCache();
+      closeDb();
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
-
-// No Vercel, o banco é inicializado pelo api/index.js (handler serverless)
-// Não inicializar aqui para evitar conflitos
-
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  logger.info('SIGTERM recebido, fechando o servidor...');
-  closeDb();
-  process.exit(0);
-});
-
-process.on('SIGINT', () => {
-  logger.info('SIGINT recebido, fechando o servidor...');
-  closeDb();
-  process.exit(0);
-});
 
 module.exports = app;

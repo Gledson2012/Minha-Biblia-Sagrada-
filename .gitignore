@@ -4,6 +4,7 @@ data/bible.db-wal
 data/bible.db-shm
 .env
 .DS_Store
+.idea/
 *.log
 tests/test.db
 tests/test.db-wal

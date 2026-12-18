@@ -1,56 +1,105 @@
 const request = require('supertest');
-const { getDb, initDb, closeDb } = require('../src/database/init');
 const path = require('path');
 const fs = require('fs');
 
-// Use a test database
-process.env.DB_PATH = path.join(__dirname, 'test.db');
+const TEST_DB_PATH = path.join(__dirname, 'test.db');
 
-// Import app after setting DB_PATH
 let app;
+let dbModule;
+let middlewareModule;
 
-beforeAll(async () => {
-  // Clear test DB
-  const testDbPath = path.join(__dirname, 'test.db');
-  if (fs.existsSync(testDbPath)) {
-    fs.unlinkSync(testDbPath);
+function removeDbFiles(dbPath) {
+  for (const suffix of ['', '-wal', '-shm']) {
+    const filePath = `${dbPath}${suffix}`;
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
   }
-  const walPath = testDbPath + '-wal';
-  const shmPath = testDbPath + '-shm';
-  if (fs.existsSync(walPath)) fs.unlinkSync(walPath);
-  if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath);
+}
 
-  // Re-require to pick up new DB_PATH
-  delete require.cache[require.resolve('../src/database/init')];
-  delete require.cache[require.resolve('../src/middleware')];
-  delete require.cache[require.resolve('../src/index')];
+beforeAll(() => {
+  process.env.NODE_ENV = 'test';
+  process.env.DB_PATH = TEST_DB_PATH;
+  removeDbFiles(TEST_DB_PATH);
 
-  // Inicializa o banco de dados para os testes
-  const { initDb } = require('../src/database/init');
-  initDb();
+  jest.resetModules();
 
+  dbModule = require('../src/database/init');
+  middlewareModule = require('../src/middleware');
+  dbModule.initDb();
   app = require('../src/index');
 });
 
 afterAll(() => {
-  closeDb();
-  const testDbPath = path.join(__dirname, 'test.db');
-  if (fs.existsSync(testDbPath)) fs.unlinkSync(testDbPath);
-  const walPath = testDbPath + '-wal';
-  const shmPath = testDbPath + '-shm';
-  if (fs.existsSync(walPath)) fs.unlinkSync(walPath);
-  if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath);
+  if (middlewareModule) {
+    middlewareModule.closeCache();
+  }
+  if (dbModule) {
+    dbModule.closeDb();
+  }
+  removeDbFiles(TEST_DB_PATH);
   delete process.env.DB_PATH;
 });
 
-describe('Health Endpoint', () => {
-  test('GET /api/v1/health returns ok', async () => {
+describe('Database Path Resolution', () => {
+  let savedEnv;
+
+  beforeEach(() => {
+    savedEnv = { ...process.env };
+  });
+
+  afterEach(() => {
+    process.env = savedEnv;
+  });
+
+  test('respects DB_PATH over VERCEL and NODE_ENV', () => {
+    process.env.DB_PATH = '/custom/path/bible.db';
+    process.env.VERCEL = '1';
+    process.env.NODE_ENV = 'production';
+    expect(dbModule.resolveDbPath()).toBe('/custom/path/bible.db');
+  });
+
+  test('uses /tmp/bible.db only when VERCEL is set', () => {
+    delete process.env.DB_PATH;
+    process.env.VERCEL = '1';
+    expect(dbModule.resolveDbPath()).toBe('/tmp/bible.db');
+  });
+
+  test('keeps data/bible.db in non-Vercel production (Docker/Render/Fly)', () => {
+    delete process.env.DB_PATH;
+    delete process.env.VERCEL;
+    process.env.NODE_ENV = 'production';
+    expect(dbModule.resolveDbPath()).toMatch(/data[/\\]bible\.db$/);
+  });
+});
+
+describe('Health Endpoint & Security Headers', () => {
+  test('GET /api/v1/health returns ok with full ACF verse count and no-store', async () => {
     const res = await request(app).get('/api/v1/health');
     expect(res.statusCode).toBe(200);
     expect(res.body.status).toBe('ok');
     expect(res.body.version).toBe('2.0.0');
     expect(res.body.database).toBeDefined();
     expect(res.body.database.connected).toBe(true);
+    expect(res.body.database.versesCount).toBe(31106);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['x-powered-by']).toBeUndefined();
+  });
+
+  test('GET /api/v1/health is not cached across requests', async () => {
+    const res1 = await request(app).get('/api/v1/health');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const res2 = await request(app).get('/api/v1/health');
+    expect(res1.body.timestamp).not.toBe(res2.body.timestamp);
+  });
+
+  test('GET /swagger.json exposes OpenAPI spec including /api/v1/health', async () => {
+    const res = await request(app).get('/swagger.json');
+    expect(res.statusCode).toBe(200);
+    expect(res.body.openapi).toBe('3.0.0');
+    expect(res.body.paths['/api/v1/health']).toBeDefined();
+    expect(res.body.paths['/api/v1/books']).toBeDefined();
   });
 });
 
@@ -90,7 +139,7 @@ describe('Books Endpoint', () => {
     const res = await request(app).get('/api/v1/books?testament=Novo Testamento');
     expect(res.statusCode).toBe(200);
     expect(res.body.meta.total).toBe(27);
-    res.body.data.forEach(book => {
+    res.body.data.forEach((book) => {
       expect(book.testament).toBe('Novo Testamento');
     });
   });
@@ -102,15 +151,36 @@ describe('Books Endpoint', () => {
     expect(res.body.meta.page).toBe(3);
   });
 
+  test('GET /api/v1/books returns 400 for invalid query params (Zod v4)', async () => {
+    const cases = [
+      '/api/v1/books?limit=abc',
+      '/api/v1/books?limit=0',
+      '/api/v1/books?limit=500',
+      '/api/v1/books?offset=-5',
+      '/api/v1/books?testament=Invalido'
+    ];
+
+    for (const url of cases) {
+      const res = await request(app).get(url);
+      expect(res.statusCode).toBe(400);
+      expect(res.body.status).toBe('error');
+    }
+  });
+
   test('GET /api/v1/books/1 returns Genesis', async () => {
     const res = await request(app).get('/api/v1/books/1');
     expect(res.statusCode).toBe(200);
     expect(res.body.data.name).toBe('Gênesis');
   });
+
+  test('GET /api/v1/books/abc returns 400', async () => {
+    const res = await request(app).get('/api/v1/books/abc');
+    expect(res.statusCode).toBe(400);
+  });
 });
 
 describe('Chapters Endpoint', () => {
-  test('GET /api/v1/chapters?bookId=1 returns chapters', async () => {
+  test('GET /api/v1/chapters?bookId=1 returns 50 chapters', async () => {
     const res = await request(app).get('/api/v1/chapters?bookId=1');
     expect(res.statusCode).toBe(200);
     expect(res.body.data.length).toBe(50);
@@ -118,6 +188,22 @@ describe('Chapters Endpoint', () => {
 
   test('GET /api/v1/chapters without bookId returns 400', async () => {
     const res = await request(app).get('/api/v1/chapters');
+    expect(res.statusCode).toBe(400);
+  });
+
+  test('GET /api/v1/chapters?bookId=abc returns 400', async () => {
+    const res = await request(app).get('/api/v1/chapters?bookId=abc');
+    expect(res.statusCode).toBe(400);
+  });
+
+  test('GET /api/v1/chapters/1 returns chapter with 31 verses', async () => {
+    const res = await request(app).get('/api/v1/chapters/1');
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.verses.length).toBe(31);
+  });
+
+  test('GET /api/v1/chapters/invalid returns 400', async () => {
+    const res = await request(app).get('/api/v1/chapters/invalid');
     expect(res.statusCode).toBe(400);
   });
 });
@@ -135,6 +221,22 @@ describe('Verses Endpoint', () => {
     expect(res.body.data.verses[0].text).toContain('Porque Deus amou o mundo');
   });
 
+  test('GET /api/v1/verses supports verseEnd range', async () => {
+    const res = await request(app).get('/api/v1/verses?bookId=1&chapter=1&verse=1&verseEnd=3');
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.verses.map((v) => v.number)).toEqual([1, 2, 3]);
+  });
+
+  test('GET /api/v1/verses with verseEnd without verse returns 400', async () => {
+    const res = await request(app).get('/api/v1/verses?bookId=1&chapter=1&verseEnd=3');
+    expect(res.statusCode).toBe(400);
+  });
+
+  test('GET /api/v1/verses with verseEnd < verse returns 400', async () => {
+    const res = await request(app).get('/api/v1/verses?bookId=1&chapter=1&verse=5&verseEnd=2');
+    expect(res.statusCode).toBe(400);
+  });
+
   test('GET /api/v1/verses without bookId returns 400', async () => {
     const res = await request(app).get('/api/v1/verses');
     expect(res.statusCode).toBe(400);
@@ -145,6 +247,7 @@ describe('Reference Endpoint', () => {
   test('GET /api/v1/reference/Joao/3/16 returns João 3:16', async () => {
     const res = await request(app).get('/api/v1/reference/Joao/3/16');
     expect(res.statusCode).toBe(200);
+    expect(res.body.data.book.number).toBe(43);
     expect(res.body.data.verse.text).toContain('Porque Deus amou o mundo');
   });
 
@@ -160,24 +263,74 @@ describe('Reference Endpoint', () => {
     expect(res.body.data.verse.text).toContain('O Senhor é o meu pastor');
   });
 
-  test('GET /api/v1/reference/Joao/3 returns chapter', async () => {
+  test('disambiguates Jó (18) vs Jo/João (43)', async () => {
+    const joAccented = await request(app).get(`/api/v1/reference/${encodeURIComponent('Jó')}/1/1`);
+    expect(joAccented.statusCode).toBe(200);
+    expect(joAccented.body.data.book.number).toBe(18);
+    expect(joAccented.body.data.book.name).toBe('Jó');
+
+    const jobEnglish = await request(app).get('/api/v1/reference/Job/1/1');
+    expect(jobEnglish.statusCode).toBe(200);
+    expect(jobEnglish.body.data.book.number).toBe(18);
+
+    const joAbbrev = await request(app).get('/api/v1/reference/Jo/3/16');
+    expect(joAbbrev.statusCode).toBe(200);
+    expect(joAbbrev.body.data.book.number).toBe(43);
+    expect(joAbbrev.body.data.book.name).toBe('João');
+  });
+
+  test('resolves 1 Timóteo, 2 Timóteo, and Cantares properly', async () => {
+    const tim1 = await request(app).get('/api/v1/reference/1-timoteo/1/1');
+    expect(tim1.statusCode).toBe(200);
+    expect(tim1.body.data.book.number).toBe(54);
+
+    const tim2 = await request(app).get('/api/v1/reference/2-timoteo/3/16');
+    expect(tim2.statusCode).toBe(200);
+    expect(tim2.body.data.book.number).toBe(55);
+    expect(tim2.body.data.verse.text).toContain('Escritura');
+
+    const cant = await request(app).get('/api/v1/reference/Cantares/1/1');
+    expect(cant.statusCode).toBe(200);
+    expect(cant.body.data.book.number).toBe(22);
+  });
+
+  test('GET /api/v1/reference/Joao/3 returns entire chapter', async () => {
     const res = await request(app).get('/api/v1/reference/Joao/3');
     expect(res.statusCode).toBe(200);
     expect(Array.isArray(res.body.data.verses)).toBe(true);
+    expect(res.body.data.verses.length).toBe(36);
   });
 
-  test('GET /api/v1/reference/InvalidBook/1/1 returns 404', async () => {
-    const res = await request(app).get('/api/v1/reference/InvalidBook/1/1');
-    expect(res.statusCode).toBe(404);
+  test('error cases return clean 400/404 without double-send crash', async () => {
+    const badBook = await request(app).get('/api/v1/reference/InvalidBook/1/1');
+    expect(badBook.statusCode).toBe(404);
+
+    const badChapter = await request(app).get('/api/v1/reference/Joao/abc/1');
+    expect(badChapter.statusCode).toBe(400);
+
+    const missingChapter = await request(app).get('/api/v1/reference/Joao/999');
+    expect(missingChapter.statusCode).toBe(404);
+
+    const badVerse = await request(app).get('/api/v1/reference/Joao/3/0');
+    expect(badVerse.statusCode).toBe(400);
+
+    const missingVerse = await request(app).get('/api/v1/reference/Joao/3/999');
+    expect(missingVerse.statusCode).toBe(404);
   });
 });
 
 describe('Random Verse Endpoint', () => {
-  test('GET /api/v1/random-verse returns a verse', async () => {
-    const res = await request(app).get('/api/v1/random-verse');
-    expect(res.statusCode).toBe(200);
-    expect(res.body.data.text).toBeDefined();
-    expect(res.body.data.book_name).toBeDefined();
+  test('GET /api/v1/random-verse returns a verse and is not cached', async () => {
+    const texts = new Set();
+    for (let i = 0; i < 5; i++) {
+      const res = await request(app).get('/api/v1/random-verse');
+      expect(res.statusCode).toBe(200);
+      expect(res.body.data.text).toBeDefined();
+      expect(res.body.data.book_name).toBeDefined();
+      expect(res.headers['cache-control']).toBe('no-store');
+      texts.add(`${res.body.data.book_id}:${res.body.data.chapter_number}:${res.body.data.verse_number}`);
+    }
+    expect(texts.size).toBeGreaterThan(1);
   });
 
   test('GET /api/v1/random-verse?testament=Novo Testamento filters correctly', async () => {
@@ -185,13 +338,26 @@ describe('Random Verse Endpoint', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body.data.testament).toBe('Novo Testamento');
   });
+
+  test('GET /api/v1/random-verse with invalid testament returns 400', async () => {
+    const res = await request(app).get('/api/v1/random-verse?testament=Invalido');
+    expect(res.statusCode).toBe(400);
+  });
 });
 
 describe('Verse of the Day Endpoint', () => {
-  test('GET /api/v1/verse-of-the-day returns a verse', async () => {
-    const res = await request(app).get('/api/v1/verse-of-the-day');
-    expect(res.statusCode).toBe(200);
-    expect(res.body.data.text).toBeDefined();
+  test('GET /api/v1/verse-of-the-day returns a real deterministic verse', async () => {
+    const res1 = await request(app).get('/api/v1/verse-of-the-day');
+    const res2 = await request(app).get('/api/v1/verse-of-the-day');
+    expect(res1.statusCode).toBe(200);
+    expect(res1.body.data.text).toBeDefined();
+    expect(res1.body.data.text).not.toContain('Texto bíblico da versão');
+    expect(res1.body.data).toEqual(res2.body.data);
+  });
+
+  test('GET /api/v1/verse-of-the-day?bibleId=nonexistent returns 404', async () => {
+    const res = await request(app).get('/api/v1/verse-of-the-day?bibleId=nonexistent');
+    expect(res.statusCode).toBe(404);
   });
 });
 
@@ -209,8 +375,23 @@ describe('Search Endpoint', () => {
     expect(res.body.data.length).toBeGreaterThan(0);
   });
 
+  test('GET /api/v1/search handles FTS5 special characters safely without 500', async () => {
+    const specialQueries = ['"Deus"', 'Deus -mundo', 'NOT', '(amor)', 'Deus*', '100%'];
+    for (const q of specialQueries) {
+      const res = await request(app).get('/api/v1/search').query({ q });
+      expect(res.statusCode).toBe(200);
+      expect(res.body.status).toBe('success');
+      expect(Array.isArray(res.body.data)).toBe(true);
+    }
+  });
+
   test('GET /api/v1/search without q returns 400', async () => {
     const res = await request(app).get('/api/v1/search');
+    expect(res.statusCode).toBe(400);
+  });
+
+  test('GET /api/v1/search with invalid limit returns 400', async () => {
+    const res = await request(app).get('/api/v1/search?q=Deus&limit=0');
     expect(res.statusCode).toBe(400);
   });
 
@@ -222,9 +403,40 @@ describe('Search Endpoint', () => {
   });
 });
 
-describe('Provérbios Data Integrity', () => {
-  test('Provérbios 3 has unique verse numbers', async () => {
-    const db = getDb();
+describe('ACF Dataset Integrity', () => {
+  test('contains all 66 books, 1189 chapters, 31106 real verses, and zero placeholders', () => {
+    const db = dbModule.getDb();
+    const booksCount = db.prepare('SELECT COUNT(*) as count FROM books').get().count;
+    const chaptersCount = db.prepare('SELECT COUNT(*) as count FROM chapters').get().count;
+    const versesCount = db.prepare('SELECT COUNT(*) as count FROM verses').get().count;
+    const placeholders = db.prepare(
+      "SELECT COUNT(*) as count FROM verses WHERE text LIKE '%Texto bíblico da versão%'"
+    ).get().count;
+
+    expect(booksCount).toBe(66);
+    expect(chaptersCount).toBe(1189);
+    expect(versesCount).toBe(31106);
+    expect(placeholders).toBe(0);
+  });
+
+  test('Salmos 119 has 176 verses and authentic ACF text at verse 105', () => {
+    const db = dbModule.getDb();
+    const verses = db.prepare(`
+      SELECT v.number, v.text
+      FROM verses v
+      JOIN chapters c ON v.chapter_id = c.id
+      JOIN books b ON c.book_id = b.id
+      WHERE b.name = 'Salmos' AND c.number = 119
+      ORDER BY v.number
+    `).all();
+
+    expect(verses.length).toBe(176);
+    expect(verses[104].number).toBe(105);
+    expect(verses[104].text).toContain('Lâmpada para os meus pés');
+  });
+
+  test('Provérbios 3 has 35 unique verse numbers', () => {
+    const db = dbModule.getDb();
     const verses = db.prepare(`
       SELECT v.number, v.text
       FROM verses v
@@ -234,10 +446,9 @@ describe('Provérbios Data Integrity', () => {
       ORDER BY v.number
     `).all();
 
-    expect(verses.length).toBeGreaterThan(0);
-    const numbers = verses.map(v => v.number);
-    const uniqueNumbers = new Set(numbers);
-    expect(numbers.length).toBe(uniqueNumbers.size);
+    expect(verses.length).toBe(35);
+    const numbers = verses.map((v) => v.number);
+    expect(numbers.length).toBe(new Set(numbers).size);
   });
 });
 

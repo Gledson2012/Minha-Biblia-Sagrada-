@@ -1,6 +1,13 @@
 const express = require('express');
 const { getDb } = require('../database/init');
-const { validateQuery, limitSchema, offsetSchema } = require('../validator');
+const {
+  validateQuery,
+  bibleIdSchema,
+  limitSchema,
+  offsetSchema,
+  sanitizeFtsQuery,
+  escapeLikePattern
+} = require('../validator');
 
 const router = express.Router();
 
@@ -9,7 +16,7 @@ const router = express.Router();
  * /api/v1/search:
  *   get:
  *     summary: Busca versículos por palavra ou frase (FTS5)
- *     description: Usa busca full-text (FTS5) do SQLite para resultados mais precisos e rápidos.
+ *     description: Usa busca full-text (FTS5) do SQLite para resultados mais precisos e rápidos, com fallback automático para LIKE.
  *     tags: [Search]
  *     parameters:
  *       - in: query
@@ -27,12 +34,15 @@ const router = express.Router();
  *         name: limit
  *         schema:
  *           type: integer
+ *           minimum: 1
+ *           maximum: 100
  *           default: 20
  *         description: Número máximo de resultados
  *       - in: query
  *         name: offset
  *         schema:
  *           type: integer
+ *           minimum: 0
  *           default: 0
  *         description: Offset para paginação
  *     responses:
@@ -69,9 +79,9 @@ const router = express.Router();
  */
 router.get('/', (req, res) => {
   try {
-    const { q, bibleId } = req.query;
+    const rawQ = Array.isArray(req.query.q) ? req.query.q[0] : req.query.q;
 
-    if (!q || q.trim().length === 0) {
+    if (typeof rawQ !== 'string' || rawQ.trim().length === 0) {
       return res.status(400).json({
         status: 'error',
         error: 'O parâmetro q (query) é obrigatório'
@@ -79,6 +89,7 @@ router.get('/', (req, res) => {
     }
 
     const { result, errors } = validateQuery(req.query, {
+      bibleId: bibleIdSchema,
       limit: limitSchema,
       offset: offsetSchema
     });
@@ -90,80 +101,89 @@ router.get('/', (req, res) => {
       });
     }
 
-    const { limit = 20, offset = 0 } = result;
-
+    const q = rawQ.trim();
+    const { bibleId, limit = 20, offset = 0 } = result;
     const db = getDb();
 
-    // Use FTS5 for full-text search
-    let ftsQuery = `
-      SELECT v.id, v.number as verse_number, v.text, 
-             c.number as chapter_number,
-             b.id as book_id, b.number as book_number, b.name as book_name, 
-             b.short_name as book_short_name, b.testament,
-             rank
-      FROM verses v
-      INNER JOIN verses_fts vf ON v.id = vf.rowid
-      JOIN chapters c ON v.chapter_id = c.id
-      JOIN books b ON v.book_id = b.id
-      WHERE verses_fts MATCH ?
-    `;
-    const ftsParams = [q];
+    let results = [];
+    let total = 0;
 
-    if (bibleId) {
-      ftsQuery += ' AND v.bible_id = ?';
-      ftsParams.push(bibleId);
+    // 1. Primary search with SQLite FTS5 (sanitized so special chars never break syntax)
+    const ftsMatch = sanitizeFtsQuery(q);
+    if (ftsMatch) {
+      try {
+        const ftsConditions = ['verses_fts MATCH ?'];
+        const ftsParams = [ftsMatch];
+
+        if (bibleId) {
+          ftsConditions.push('v.bible_id = ?');
+          ftsParams.push(bibleId);
+        }
+
+        const ftsWhere = `WHERE ${ftsConditions.join(' AND ')}`;
+
+        total = db.prepare(`
+          SELECT COUNT(*) as total
+          FROM verses v
+          INNER JOIN verses_fts vf ON v.id = vf.rowid
+          ${ftsWhere}
+        `).get(...ftsParams).total;
+
+        if (total > 0) {
+          results = db.prepare(`
+            SELECT v.id, v.number as verse_number, v.text,
+                   c.number as chapter_number,
+                   b.id as book_id, b.number as book_number, b.name as book_name,
+                   b.short_name as book_short_name, b.testament,
+                   rank
+            FROM verses v
+            INNER JOIN verses_fts vf ON v.id = vf.rowid
+            JOIN chapters c ON v.chapter_id = c.id
+            JOIN books b ON v.book_id = b.id
+            ${ftsWhere}
+            ORDER BY rank
+            LIMIT ? OFFSET ?
+          `).all(...ftsParams, limit, offset);
+        }
+      } catch (_ftsError) {
+        // Fallback to LIKE search if FTS5 rejects the expression
+        total = 0;
+        results = [];
+      }
     }
 
-    // Count total
-    const countQuery = ftsQuery.replace(
-      'SELECT v.id, v.number as verse_number, v.text, \n             c.number as chapter_number,\n             b.id as book_id, b.number as book_number, b.name as book_name, \n             b.short_name as book_short_name, b.testament,\n             rank',
-      'SELECT COUNT(*) as total'
-    );
-    const total = db.prepare(countQuery).get(...ftsParams).total;
-
-    ftsQuery += ' ORDER BY rank LIMIT ? OFFSET ?';
-    ftsParams.push(limit, offset);
-
-    let results = db.prepare(ftsQuery).all(...ftsParams);
-
-    // Fallback to LIKE if FTS returns no results
-    if (results.length === 0) {
-      let likeQuery = `
-        SELECT v.number as verse_number, v.text, 
-               c.number as chapter_number,
-               b.id as book_id, b.number as book_number, b.name as book_name, 
-               b.short_name as book_short_name, b.testament
-        FROM verses v
-        JOIN chapters c ON v.chapter_id = c.id
-        JOIN books b ON v.book_id = b.id
-        WHERE v.text LIKE ?
-      `;
-      const likeParams = [`%${q}%`];
+    // 2. Fallback to escaped LIKE search when FTS5 returns no matches
+    if (total === 0) {
+      const likeConditions = ["v.text LIKE ? ESCAPE '\\'"];
+      const likeParams = [`%${escapeLikePattern(q)}%`];
 
       if (bibleId) {
-        likeQuery += ' AND v.bible_id = ?';
+        likeConditions.push('v.bible_id = ?');
         likeParams.push(bibleId);
       }
 
-      const likeTotal = db.prepare(likeQuery.replace('SELECT v.number as verse_number, v.text, \n               c.number as chapter_number,\n               b.id as book_id, b.number as book_number, b.name as book_name, \n               b.short_name as book_short_name, b.testament', 'SELECT COUNT(*) as total')).get(...likeParams).total;
+      const likeWhere = `WHERE ${likeConditions.join(' AND ')}`;
 
-      likeQuery += ' ORDER BY b.number, c.number, v.number LIMIT ? OFFSET ?';
-      likeParams.push(limit, offset);
+      total = db.prepare(`
+        SELECT COUNT(*) as total
+        FROM verses v
+        ${likeWhere}
+      `).get(...likeParams).total;
 
-      results = db.prepare(likeQuery).all(...likeParams);
-
-      const finalTotal = likeTotal;
-      return res.json({
-        status: 'success',
-        data: results,
-        meta: {
-          page: Math.floor(offset / limit) + 1,
-          limit,
-          total: finalTotal,
-          totalPages: Math.ceil(finalTotal / limit),
-          query: q
-        }
-      });
+      if (total > 0) {
+        results = db.prepare(`
+          SELECT v.id, v.number as verse_number, v.text,
+                 c.number as chapter_number,
+                 b.id as book_id, b.number as book_number, b.name as book_name,
+                 b.short_name as book_short_name, b.testament
+          FROM verses v
+          JOIN chapters c ON v.chapter_id = c.id
+          JOIN books b ON v.book_id = b.id
+          ${likeWhere}
+          ORDER BY b.number, c.number, v.number
+          LIMIT ? OFFSET ?
+        `).all(...likeParams, limit, offset);
+      }
     }
 
     res.json({

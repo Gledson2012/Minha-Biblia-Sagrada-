@@ -1,5 +1,13 @@
 const express = require('express');
 const { getDb } = require('../database/init');
+const {
+  validateQuery,
+  bibleIdSchema,
+  bookIdSchema,
+  chapterSchema,
+  verseSchema,
+  verseEndSchema
+} = require('../validator');
 
 const router = express.Router();
 
@@ -36,24 +44,56 @@ const router = express.Router();
  *         name: verseEnd
  *         schema:
  *           type: integer
- *         description: Versículo final do intervalo
+ *         description: Versículo final do intervalo (requer verse)
  *     responses:
  *       200:
  *         description: Versículos encontrados
+ *       400:
+ *         description: Parâmetros inválidos
  *       404:
  *         description: Versículos não encontrados
  */
 router.get('/', (req, res) => {
   try {
-    const db = getDb();
-    const { bibleId, bookId, chapter, verse, verseEnd } = req.query;
-
-    if (!bookId || !chapter) {
+    if (!req.query.bookId || !req.query.chapter) {
       return res.status(400).json({
         status: 'error',
         error: 'Os parâmetros bookId e chapter são obrigatórios'
       });
     }
+
+    const { result, errors } = validateQuery(req.query, {
+      bibleId: bibleIdSchema,
+      bookId: bookIdSchema,
+      chapter: chapterSchema,
+      verse: verseSchema,
+      verseEnd: verseEndSchema
+    });
+
+    if (errors.length > 0) {
+      return res.status(400).json({
+        status: 'error',
+        error: `Parâmetros inválidos: ${errors.join(', ')}`
+      });
+    }
+
+    const { bibleId, bookId, chapter, verse, verseEnd } = result;
+
+    if (verseEnd !== undefined && verse === undefined) {
+      return res.status(400).json({
+        status: 'error',
+        error: 'O parâmetro verse é obrigatório quando verseEnd é informado'
+      });
+    }
+
+    if (verseEnd !== undefined && verseEnd < verse) {
+      return res.status(400).json({
+        status: 'error',
+        error: 'O parâmetro verseEnd deve ser maior ou igual a verse'
+      });
+    }
+
+    const db = getDb();
 
     // Find the chapter
     let chapterQuery = `
@@ -92,10 +132,10 @@ router.get('/', (req, res) => {
     `;
     const versesParams = [chapterData.id];
 
-    if (verseEnd) {
+    if (verseEnd !== undefined) {
       versesQuery += ' AND v.number >= ? AND v.number <= ?';
       versesParams.push(verse, verseEnd);
-    } else if (verse) {
+    } else if (verse !== undefined) {
       versesQuery += ' AND v.number = ?';
       versesParams.push(verse);
     }
@@ -122,7 +162,7 @@ router.get('/', (req, res) => {
           testament: book.testament,
           chapters_count: book.chapters_count
         },
-        chapter: parseInt(chapter),
+        chapter,
         verses
       }
     });

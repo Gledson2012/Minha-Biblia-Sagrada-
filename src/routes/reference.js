@@ -1,8 +1,50 @@
 const express = require('express');
 const { getDb } = require('../database/init');
-const { getBookIdByName } = require('../validator');
+const { getBookIdByName, parsePositiveInt } = require('../validator');
 
 const router = express.Router();
+
+/**
+ * @swagger
+ * /api/v1/reference/{bookName}/{chapter}:
+ *   get:
+ *     summary: "Busca capítulo completo por referência (nome do livro)"
+ *     description: "Retorna todos os versículos de um capítulo usando o nome do livro (suporta nomes com e sem acentos e abreviações)."
+ *     tags: [Reference]
+ *     parameters:
+ *       - in: path
+ *         name: bookName
+ *         required: true
+ *         schema:
+ *           type: string
+ *         description: "Nome ou abreviação do livro (ex: Joao, Genesis, Salmos, Jó)"
+ *       - in: path
+ *         name: chapter
+ *         required: true
+ *         schema:
+ *           type: integer
+ *         description: "Número do capítulo"
+ *       - in: query
+ *         name: bibleId
+ *         schema:
+ *           type: string
+ *         description: "ID da versão bíblica (opcional)"
+ *     responses:
+ *       200:
+ *         description: "Capítulo encontrado"
+ *       400:
+ *         description: "Parâmetros inválidos"
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       404:
+ *         description: "Livro ou capítulo não encontrado"
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ */
 
 /**
  * @swagger
@@ -17,7 +59,7 @@ const router = express.Router();
  *         required: true
  *         schema:
  *           type: string
- *         description: "Nome do livro (ex: Joao, Genesis, Salmos)"
+ *         description: "Nome do livro (ex: Joao, Genesis, Salmos, Jó)"
  *       - in: path
  *         name: chapter
  *         required: true
@@ -30,6 +72,11 @@ const router = express.Router();
  *         schema:
  *           type: integer
  *         description: "Número do versículo"
+ *       - in: query
+ *         name: bibleId
+ *         schema:
+ *           type: string
+ *         description: "ID da versão bíblica (opcional)"
  *     responses:
  *       200:
  *         description: "Versículo encontrado"
@@ -62,59 +109,90 @@ const router = express.Router();
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-// Helper function to resolve book and chapter
-function resolveBookAndChapter(bookName, chapter, res) {
-  const bookId = getBookIdByName(bookName);
-  if (!bookId) {
-    return res.status(404).json({
-      status: 'error',
-      error: `Livro "${bookName}" não encontrado. Verifique o nome do livro.`
-    });
+
+// Helper function to resolve book and chapter without sending HTTP responses directly
+function resolveBookAndChapter(bookName, chapter, bibleId) {
+  const bookNumber = getBookIdByName(bookName);
+  if (!bookNumber) {
+    return {
+      error: {
+        status: 404,
+        message: `Livro "${bookName}" não encontrado. Verifique o nome do livro.`
+      }
+    };
   }
 
-  const chapterNum = parseInt(chapter);
-  if (isNaN(chapterNum) || chapterNum < 1) {
-    return res.status(400).json({
-      status: 'error',
-      error: 'Número do capítulo inválido'
-    });
+  const chapterNum = parsePositiveInt(chapter);
+  if (!chapterNum) {
+    return {
+      error: {
+        status: 400,
+        message: 'Número do capítulo inválido'
+      }
+    };
   }
 
   const db = getDb();
 
-  const chapterData = db.prepare(`
-    SELECT c.id
-    FROM chapters c
-    JOIN books b ON c.book_id = b.id
-    WHERE c.book_id = ? AND c.number = ?
-  `).get(bookId, chapterNum);
+  let bookQuery = `
+    SELECT id, number, name, short_name, testament, chapters_count
+    FROM books
+    WHERE number = ?
+  `;
+  const bookParams = [bookNumber];
 
-  if (!chapterData) {
-    return res.status(404).json({
-      status: 'error',
-      error: `Capítulo ${chapterNum} não encontrado no livro ${bookName}`
-    });
+  if (bibleId) {
+    bookQuery += ' AND bible_id = ?';
+    bookParams.push(bibleId);
   }
 
-  const book = db.prepare(`
-    SELECT id, number, name, short_name, testament, chapters_count
-    FROM books WHERE id = ?
-  `).get(bookId);
+  bookQuery += ' ORDER BY id LIMIT 1';
 
-  return { bookId, chapterNum, chapterData, book, db };
+  const book = db.prepare(bookQuery).get(...bookParams);
+  if (!book) {
+    return {
+      error: {
+        status: 404,
+        message: `Livro "${bookName}" não encontrado para a versão informada.`
+      }
+    };
+  }
+
+  const chapterData = db.prepare(`
+    SELECT id
+    FROM chapters
+    WHERE book_id = ? AND number = ?
+  `).get(book.id, chapterNum);
+
+  if (!chapterData) {
+    return {
+      error: {
+        status: 404,
+        message: `Capítulo ${chapterNum} não encontrado no livro ${book.name}`
+      }
+    };
+  }
+
+  return { chapterNum, chapterData, book, db };
 }
 
 // GET /:bookName/:chapter - returns entire chapter
 router.get('/:bookName/:chapter', (req, res) => {
   try {
     const { bookName, chapter } = req.params;
+    const { bibleId } = req.query;
 
-    const result = resolveBookAndChapter(bookName, chapter, res);
-    if (!result) return;
+    const resolved = resolveBookAndChapter(bookName, chapter, bibleId);
+    if (resolved.error) {
+      return res.status(resolved.error.status).json({
+        status: 'error',
+        error: resolved.error.message
+      });
+    }
 
-    const { chapterData, book } = result;
+    const { chapterNum, chapterData, book, db } = resolved;
 
-    const verses = getDb().prepare(`
+    const verses = db.prepare(`
       SELECT number, text
       FROM verses
       WHERE chapter_id = ?
@@ -131,7 +209,7 @@ router.get('/:bookName/:chapter', (req, res) => {
           short_name: book.short_name,
           testament: book.testament
         },
-        chapter: parseInt(chapter),
+        chapter: chapterNum,
         verses
       }
     });
@@ -147,21 +225,27 @@ router.get('/:bookName/:chapter', (req, res) => {
 router.get('/:bookName/:chapter/:verse', (req, res) => {
   try {
     const { bookName, chapter, verse } = req.params;
+    const { bibleId } = req.query;
 
-    const result = resolveBookAndChapter(bookName, chapter, res);
-    if (!result) return;
+    const resolved = resolveBookAndChapter(bookName, chapter, bibleId);
+    if (resolved.error) {
+      return res.status(resolved.error.status).json({
+        status: 'error',
+        error: resolved.error.message
+      });
+    }
 
-    const { chapterData, book } = result;
+    const { chapterNum, chapterData, book, db } = resolved;
 
-    const verseNum = parseInt(verse);
-    if (isNaN(verseNum) || verseNum < 1) {
+    const verseNum = parsePositiveInt(verse);
+    if (!verseNum) {
       return res.status(400).json({
         status: 'error',
         error: 'Número do versículo inválido'
       });
     }
 
-    const verseData = getDb().prepare(`
+    const verseData = db.prepare(`
       SELECT number, text
       FROM verses
       WHERE chapter_id = ? AND number = ?
@@ -184,7 +268,7 @@ router.get('/:bookName/:chapter/:verse', (req, res) => {
           short_name: book.short_name,
           testament: book.testament
         },
-        chapter: parseInt(chapter),
+        chapter: chapterNum,
         verse: verseData
       }
     });

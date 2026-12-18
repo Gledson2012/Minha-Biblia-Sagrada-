@@ -1,23 +1,35 @@
 // Vercel serverless handler para Bíblia Sagrada API
 // Este arquivo é o entry point do Vercel para o app Express
 
+const fs = require('fs');
+
 let app;
 let isInitialized = false;
 
-// Inicialização lazy do banco de dados no cold start
+function cleanupDbFiles(dbPath) {
+  for (const suffix of ['', '-wal', '-shm']) {
+    const filePath = `${dbPath}${suffix}`;
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  }
+}
+
+// Inicialização lazy do banco de dados no cold start (reutiliza /tmp/bible.db se íntegro)
 function ensureInitialized() {
   if (!isInitialized) {
-    // Remove o banco antigo do /tmp se existir (para garantir dados frescos)
-    const fs = require('fs');
-    const dbPath = '/tmp/bible.db';
-    if (fs.existsSync(dbPath)) {
-      fs.unlinkSync(dbPath);
+    const { initDb, closeDb, resolveDbPath } = require('../src/database/init');
+    const dbPath = resolveDbPath();
+
+    try {
+      initDb();
+    } catch (_err) {
+      // Se o banco em /tmp estiver corrompido, limpa completamente e recria
+      closeDb();
+      cleanupDbFiles(dbPath);
+      initDb();
     }
-    
-    // Importa e inicializa
-    const { initDb } = require('../src/database/init');
-    initDb();
-    
+
     app = require('../src/index');
     isInitialized = true;
   }

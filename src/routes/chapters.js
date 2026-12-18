@@ -1,5 +1,6 @@
 const express = require('express');
 const { getDb } = require('../database/init');
+const { validateQuery, bibleIdSchema, bookIdSchema, parsePositiveInt } = require('../validator');
 
 const router = express.Router();
 
@@ -24,20 +25,34 @@ const router = express.Router();
  *     responses:
  *       200:
  *         description: Lista de capítulos
+ *       400:
+ *         description: Parâmetros inválidos
  *       404:
  *         description: Livro não encontrado
  */
 router.get('/', (req, res) => {
   try {
-    const db = getDb();
-    const { bookId, bibleId } = req.query;
-
-    if (!bookId) {
+    if (!req.query.bookId) {
       return res.status(400).json({
         status: 'error',
         error: 'O parâmetro bookId é obrigatório'
       });
     }
+
+    const { result, errors } = validateQuery(req.query, {
+      bookId: bookIdSchema,
+      bibleId: bibleIdSchema
+    });
+
+    if (errors.length > 0) {
+      return res.status(400).json({
+        status: 'error',
+        error: `Parâmetros inválidos: ${errors.join(', ')}`
+      });
+    }
+
+    const { bookId, bibleId } = result;
+    const db = getDb();
 
     let query = `
       SELECT c.id, c.number, c.verses_count, b.name as book_name, b.short_name as book_short_name
@@ -91,11 +106,21 @@ router.get('/', (req, res) => {
  *     responses:
  *       200:
  *         description: Capítulo com versículos
+ *       400:
+ *         description: ID do capítulo inválido
  *       404:
  *         description: Capítulo não encontrado
  */
 router.get('/:chapterId', (req, res) => {
   try {
+    const chapterId = parsePositiveInt(req.params.chapterId);
+    if (!chapterId) {
+      return res.status(400).json({
+        status: 'error',
+        error: 'ID do capítulo inválido'
+      });
+    }
+
     const db = getDb();
 
     const chapter = db.prepare(`
@@ -103,7 +128,7 @@ router.get('/:chapterId', (req, res) => {
       FROM chapters c
       JOIN books b ON c.book_id = b.id
       WHERE c.id = ?
-    `).get(req.params.chapterId);
+    `).get(chapterId);
 
     if (!chapter) {
       return res.status(404).json({
@@ -117,7 +142,7 @@ router.get('/:chapterId', (req, res) => {
       FROM verses
       WHERE chapter_id = ?
       ORDER BY number
-    `).all(req.params.chapterId);
+    `).all(chapterId);
 
     res.json({
       status: 'success',

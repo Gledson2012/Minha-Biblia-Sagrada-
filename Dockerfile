@@ -7,7 +7,7 @@ COPY package*.json ./
 RUN npm ci
 
 COPY . .
-RUN npm test || true
+RUN npm test
 
 # Production stage
 FROM node:20-alpine AS production
@@ -15,9 +15,10 @@ FROM node:20-alpine AS production
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm ci --only=production && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/src ./src
+COPY --from=builder /app/data/bibles ./data/bibles
 
 RUN mkdir -p data
 

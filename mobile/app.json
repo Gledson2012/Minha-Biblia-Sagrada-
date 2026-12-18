@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "Minha Bíblia Sagrada",
+    "slug": "minha-biblia-sagrada",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "minhabiblia",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.minhabiblia.sagrada"
+    },
+    "android": {
+      "package": "com.minhabiblia.sagrada",
+      "adaptiveIcon": {
+        "backgroundColor": "#FBF8F1"
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

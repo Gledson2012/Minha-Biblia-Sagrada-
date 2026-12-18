@@ -1,6 +1,13 @@
 const express = require('express');
 const { getDb } = require('../database/init');
-const { validateQuery, testamentSchema, limitSchema, offsetSchema } = require('../validator');
+const {
+  validateQuery,
+  bibleIdSchema,
+  testamentSchema,
+  limitSchema,
+  offsetSchema,
+  parsePositiveInt
+} = require('../validator');
 
 const router = express.Router();
 
@@ -26,12 +33,15 @@ const router = express.Router();
  *         name: limit
  *         schema:
  *           type: integer
+ *           minimum: 1
+ *           maximum: 100
  *           default: 20
  *         description: Número máximo de resultados
  *       - in: query
  *         name: offset
  *         schema:
  *           type: integer
+ *           minimum: 0
  *           default: 0
  *         description: Offset para paginação
  *     responses:
@@ -58,6 +68,7 @@ const router = express.Router();
 router.get('/', (req, res) => {
   try {
     const { result, errors } = validateQuery(req.query, {
+      bibleId: bibleIdSchema,
       testament: testamentSchema,
       limit: limitSchema,
       offset: offsetSchema
@@ -70,36 +81,39 @@ router.get('/', (req, res) => {
       });
     }
 
-    const { bibleId, testament, limit = 20, offset = 0 } = { ...req.query, ...result };
-
+    const { bibleId, testament, limit = 20, offset = 0 } = result;
     const db = getDb();
 
-    let query = `
-      SELECT b.id, b.number, b.testament, b.name, b.short_name, b.chapters_count, bi.name as bible_name
-      FROM books b
-      JOIN bibles bi ON b.bible_id = bi.id
-      WHERE 1=1
-    `;
+    const conditions = ['1=1'];
     const params = [];
 
     if (bibleId) {
-      query += ' AND b.bible_id = ?';
+      conditions.push('b.bible_id = ?');
       params.push(bibleId);
     }
 
     if (testament) {
-      query += ' AND b.testament = ?';
+      conditions.push('b.testament = ?');
       params.push(testament);
     }
 
-    // Count total
-    const countQuery = query.replace('SELECT b.id, b.number, b.testament, b.name, b.short_name, b.chapters_count, bi.name as bible_name', 'SELECT COUNT(*) as total');
-    const total = db.prepare(countQuery).get(...params).total;
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
-    query += ' ORDER BY b.number LIMIT ? OFFSET ?';
-    params.push(limit, offset);
+    const total = db.prepare(`
+      SELECT COUNT(*) as total
+      FROM books b
+      JOIN bibles bi ON b.bible_id = bi.id
+      ${whereClause}
+    `).get(...params).total;
 
-    const books = db.prepare(query).all(...params);
+    const books = db.prepare(`
+      SELECT b.id, b.number, b.testament, b.name, b.short_name, b.chapters_count, bi.name as bible_name
+      FROM books b
+      JOIN bibles bi ON b.bible_id = bi.id
+      ${whereClause}
+      ORDER BY b.number
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
 
     res.json({
       status: 'success',
@@ -135,18 +149,28 @@ router.get('/', (req, res) => {
  *     responses:
  *       200:
  *         description: Detalhes do livro
+ *       400:
+ *         description: ID do livro inválido
  *       404:
  *         description: Livro não encontrado
  */
 router.get('/:bookId', (req, res) => {
   try {
+    const bookId = parsePositiveInt(req.params.bookId);
+    if (!bookId) {
+      return res.status(400).json({
+        status: 'error',
+        error: 'ID do livro inválido'
+      });
+    }
+
     const db = getDb();
     const book = db.prepare(`
       SELECT b.id, b.number, b.testament, b.name, b.short_name, b.chapters_count, bi.name as bible_name
       FROM books b
       JOIN bibles bi ON b.bible_id = bi.id
       WHERE b.id = ?
-    `).get(req.params.bookId);
+    `).get(bookId);
 
     if (!book) {
       return res.status(404).json({
