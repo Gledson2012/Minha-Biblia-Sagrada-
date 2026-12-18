@@ -149,6 +149,7 @@ npm run test:watch
 | Método | Endpoint | Descrição |
 |--------|----------|-----------|
 | GET | `/api/v1/reference/Joao/3/16` | João 3:16 |
+| GET | `/api/v1/reference/Joao/3/16-18` | Intervalo João 3:16-18 |
 | GET | `/api/v1/reference/Genesis/1/1` | Gênesis 1:1 |
 | GET | `/api/v1/reference/Salmos/23` | Salmo 23 (capítulo inteiro) |
 
@@ -165,6 +166,8 @@ npm run test:watch
 | Método | Endpoint | Descrição |
 |--------|----------|-----------|
 | GET | `/api/v1/search?q=amor` | Busca por palavra |
+| GET | `/api/v1/search?q=amor&testament=Novo Testamento` | Busca filtrada por testamento |
+| GET | `/api/v1/search?q=pastor&bookId=19` | Busca filtrada por livro (ex: Salmos) |
 | GET | `/api/v1/search?q=Deus&limit=10` | Busca com limite |
 | GET | `/api/v1/search?q=Deus&limit=5&offset=0` | Busca com paginação |
 
@@ -268,6 +271,7 @@ O projeto usa SQLite com FTS5 (Full-Text Search) para armazenamento. O banco de 
 | RATE_LIMIT_WINDOW_MS | Janela de rate limit (ms) | 900000 |
 | RATE_LIMIT_MAX | Máximo de requisições por janela | 100 |
 | DB_PATH | Caminho do banco de dados | data/bible.db |
+| BIBLES_DIR | Diretório de datasets e `versions.json` opcional | data/bibles |
 
 ## 🚀 Novidades na Versão 2.0
 

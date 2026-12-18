@@ -62,6 +62,35 @@ function parsePositiveInt(value) {
   return Number.isSafeInteger(num) && num >= 1 ? num : null;
 }
 
+// Parse a single verse ("16") or verse range ("16-18") path parameter
+function parseVerseRange(value) {
+  if (typeof value !== 'string') {
+    return { error: 'Número do versículo inválido' };
+  }
+
+  const single = parsePositiveInt(value);
+  if (single !== null) {
+    return { start: single, end: null, isRange: false };
+  }
+
+  const rangeMatch = /^(\d+)-(\d+)$/.exec(value);
+  if (!rangeMatch) {
+    return { error: 'Número do versículo inválido' };
+  }
+
+  const start = parsePositiveInt(rangeMatch[1]);
+  const end = parsePositiveInt(rangeMatch[2]);
+  if (start === null || end === null) {
+    return { error: 'Número do versículo inválido' };
+  }
+
+  if (end < start) {
+    return { error: 'Intervalo de versículos inválido: o versículo final deve ser maior ou igual ao inicial' };
+  }
+
+  return { start, end, isRange: true };
+}
+
 // Escape user search query for SQLite FTS5 MATCH syntax
 function sanitizeFtsQuery(rawQuery) {
   if (typeof rawQuery !== 'string') return '';
@@ -175,6 +204,7 @@ function getBookIdByName(name) {
 module.exports = {
   validateQuery,
   parsePositiveInt,
+  parseVerseRange,
   sanitizeFtsQuery,
   escapeLikePattern,
   bibleIdSchema,

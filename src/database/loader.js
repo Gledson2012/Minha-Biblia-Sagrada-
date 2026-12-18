@@ -73,6 +73,8 @@ const CANONICAL_BOOKS = [
   { number: 66, testament: 'Novo Testamento', name: 'Apocalipse', short_name: 'Ap' }
 ];
 
+const DEFAULT_BIBLES_DIR = path.join(__dirname, '../../data/bibles');
+
 const DEFAULT_BIBLE_VERSIONS = [
   {
     id: 'almeida',
@@ -81,9 +83,62 @@ const DEFAULT_BIBLE_VERSIONS = [
     language: 'pt',
     testaments: 'Antigo Testamento, Novo Testamento',
     copyright: 'Domínio público',
-    datasetPath: path.join(__dirname, '../../data/bibles/pt_acf.json')
+    datasetPath: path.join(DEFAULT_BIBLES_DIR, 'pt_acf.json')
   }
 ];
+
+// Discover default + optional extra versions declared in data/bibles/versions.json
+function getConfiguredBibleVersions(biblesDir = process.env.BIBLES_DIR || DEFAULT_BIBLES_DIR) {
+  const versions = [...DEFAULT_BIBLE_VERSIONS];
+  const manifestPath = path.join(biblesDir, 'versions.json');
+
+  if (!fs.existsSync(manifestPath)) {
+    return versions;
+  }
+
+  const raw = fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '');
+  const extras = JSON.parse(raw);
+
+  if (!Array.isArray(extras)) {
+    throw new Error(`Manifesto de versões inválido (${manifestPath}): esperado array JSON`);
+  }
+
+  const knownIds = new Set(versions.map((v) => v.id));
+
+  for (const entry of extras) {
+    if (!entry || typeof entry.id !== 'string' || !entry.id.trim()) {
+      throw new Error(`Entrada inválida em ${manifestPath}: campo "id" é obrigatório`);
+    }
+    if (typeof entry.name !== 'string' || !entry.name.trim()) {
+      throw new Error(`Entrada inválida em ${manifestPath} (${entry.id}): campo "name" é obrigatório`);
+    }
+    if (typeof entry.file !== 'string' || !entry.file.trim()) {
+      throw new Error(`Entrada inválida em ${manifestPath} (${entry.id}): campo "file" é obrigatório`);
+    }
+
+    const id = entry.id.trim();
+    if (knownIds.has(id)) {
+      continue;
+    }
+
+    const datasetPath = path.isAbsolute(entry.file)
+      ? entry.file
+      : path.resolve(biblesDir, entry.file);
+
+    versions.push({
+      id,
+      name: entry.name.trim(),
+      description: entry.description || `${entry.name.trim()}`,
+      language: entry.language || 'pt',
+      testaments: entry.testaments || 'Antigo Testamento, Novo Testamento',
+      copyright: entry.copyright || 'Domínio público',
+      datasetPath
+    });
+    knownIds.add(id);
+  }
+
+  return versions;
+}
 
 // Load and validate a Bible JSON dataset (array of 66 books with chapters: string[][])
 function loadBibleDataset(datasetPath) {
@@ -183,6 +238,7 @@ function importBibleVersion(database, versionConfig) {
 module.exports = {
   CANONICAL_BOOKS,
   DEFAULT_BIBLE_VERSIONS,
+  getConfiguredBibleVersions,
   loadBibleDataset,
   importBibleVersion
 };

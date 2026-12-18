@@ -299,6 +299,40 @@ describe('Reference Endpoint', () => {
     expect(res.statusCode).toBe(200);
     expect(Array.isArray(res.body.data.verses)).toBe(true);
     expect(res.body.data.verses.length).toBe(36);
+    expect(res.body.data.book.chapters_count).toBe(21);
+  });
+
+  test('GET /api/v1/reference/Joao/3/16-18 returns verse range', async () => {
+    const res = await request(app).get('/api/v1/reference/Joao/3/16-18');
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.book.number).toBe(43);
+    expect(res.body.data.chapter).toBe(3);
+    expect(res.body.data.verse).toBeUndefined();
+    expect(res.body.data.verses.map((v) => v.number)).toEqual([16, 17, 18]);
+    expect(res.body.data.verses[0].text).toContain('Porque Deus amou o mundo');
+  });
+
+  test('GET /api/v1/reference/Joao/3/16-16 returns single-element range', async () => {
+    const res = await request(app).get('/api/v1/reference/Joao/3/16-16');
+    expect(res.statusCode).toBe(200);
+    expect(res.body.data.verses.map((v) => v.number)).toEqual([16]);
+  });
+
+  test('reference range error cases and empty bibleId return 400/404', async () => {
+    const reversedRange = await request(app).get('/api/v1/reference/Joao/3/18-16');
+    expect(reversedRange.statusCode).toBe(400);
+
+    const zeroRange = await request(app).get('/api/v1/reference/Joao/3/0-5');
+    expect(zeroRange.statusCode).toBe(400);
+
+    const malformedRange = await request(app).get('/api/v1/reference/Joao/3/16-abc');
+    expect(malformedRange.statusCode).toBe(400);
+
+    const outOfBoundsRange = await request(app).get('/api/v1/reference/Joao/3/900-905');
+    expect(outOfBoundsRange.statusCode).toBe(404);
+
+    const emptyBibleId = await request(app).get('/api/v1/reference/Joao/3/16?bibleId=');
+    expect(emptyBibleId.statusCode).toBe(400);
   });
 
   test('error cases return clean 400/404 without double-send crash', async () => {
@@ -400,6 +434,89 @@ describe('Search Endpoint', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body.data.length).toBeLessThanOrEqual(5);
     expect(res.body.meta.page).toBe(1);
+  });
+
+  test('GET /api/v1/search filters by bookId (FTS5 and LIKE fallback)', async () => {
+    const ftsRes = await request(app).get('/api/v1/search?q=pastor&bookId=19');
+    expect(ftsRes.statusCode).toBe(200);
+    expect(ftsRes.body.data.length).toBeGreaterThan(0);
+    ftsRes.body.data.forEach((v) => {
+      expect(v.book_id).toBe(19);
+      expect(v.book_name).toBe('Salmos');
+    });
+
+    // Substring query forces LIKE fallback
+    const likeRes = await request(app).get('/api/v1/search?q=princíp&bookId=1');
+    expect(likeRes.statusCode).toBe(200);
+    expect(likeRes.body.data.length).toBeGreaterThan(0);
+    likeRes.body.data.forEach((v) => {
+      expect(v.book_id).toBe(1);
+    });
+  });
+
+  test('GET /api/v1/search filters by testament (FTS5 and LIKE fallback)', async () => {
+    const ftsRes = await request(app)
+      .get('/api/v1/search')
+      .query({ q: 'amor', testament: 'Novo Testamento', limit: 25 });
+    expect(ftsRes.statusCode).toBe(200);
+    expect(ftsRes.body.data.length).toBeGreaterThan(0);
+    ftsRes.body.data.forEach((v) => {
+      expect(v.testament).toBe('Novo Testamento');
+    });
+
+    const likeRes = await request(app)
+      .get('/api/v1/search')
+      .query({ q: 'princíp', testament: 'Antigo Testamento', limit: 25 });
+    expect(likeRes.statusCode).toBe(200);
+    expect(likeRes.body.data.length).toBeGreaterThan(0);
+    likeRes.body.data.forEach((v) => {
+      expect(v.testament).toBe('Antigo Testamento');
+    });
+
+    // Conflicting bookId (Gênesis = AT) + Novo Testamento yields empty result
+    const conflictRes = await request(app)
+      .get('/api/v1/search')
+      .query({ q: 'Deus', bookId: 1, testament: 'Novo Testamento' });
+    expect(conflictRes.statusCode).toBe(200);
+    expect(conflictRes.body.meta.total).toBe(0);
+    expect(conflictRes.body.data).toEqual([]);
+  });
+
+  test('GET /api/v1/search returns 400 for invalid bookId or testament', async () => {
+    const badBook = await request(app).get('/api/v1/search?q=Deus&bookId=abc');
+    expect(badBook.statusCode).toBe(400);
+
+    const badTestament = await request(app).get('/api/v1/search?q=Deus&testament=Invalido');
+    expect(badTestament.statusCode).toBe(400);
+  });
+});
+
+describe('Multi-Version Manifest Loader', () => {
+  test('getConfiguredBibleVersions merges optional versions.json entries', () => {
+    const os = require('os');
+    const { getConfiguredBibleVersions } = require('../src/database/loader');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bibles-manifest-'));
+
+    try {
+      const acfPath = path.join(__dirname, '../data/bibles/pt_acf.json');
+      fs.writeFileSync(
+        path.join(tmpDir, 'versions.json'),
+        JSON.stringify([
+          {
+            id: 'almeida-alt',
+            name: 'Almeida Alternativa',
+            language: 'pt',
+            file: acfPath
+          }
+        ])
+      );
+
+      const versions = getConfiguredBibleVersions(tmpDir);
+      expect(versions.map((v) => v.id)).toEqual(['almeida', 'almeida-alt']);
+      expect(versions[1].datasetPath).toBe(acfPath);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

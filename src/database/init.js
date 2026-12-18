@@ -1,7 +1,7 @@
 const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
-const { DEFAULT_BIBLE_VERSIONS, importBibleVersion } = require('./loader');
+const { getConfiguredBibleVersions, importBibleVersion } = require('./loader');
 
 function resolveDbPath() {
   if (process.env.DB_PATH) {
@@ -143,35 +143,41 @@ function initDb() {
 }
 
 function seedData(database) {
-  const existing = database.prepare('SELECT COUNT(*) as count FROM bibles').get();
+  const existingRows = database.prepare('SELECT id FROM bibles').all();
+  let existingIds = new Set(existingRows.map((row) => row.id));
 
-  if (existing.count > 0) {
+  if (existingIds.size > 0) {
     // Automatically upgrade legacy databases that still contain placeholder verses
     const legacyPlaceholders = database.prepare(
       "SELECT COUNT(*) as count FROM verses WHERE text LIKE '%Texto bíblico da versão Almeida Corrigida Fiel.%'"
     ).get();
 
-    if (legacyPlaceholders.count === 0) {
-      return false;
+    if (legacyPlaceholders.count > 0) {
+      const clearLegacy = database.transaction(() => {
+        database.exec(`
+          DELETE FROM verses;
+          DELETE FROM chapters;
+          DELETE FROM books;
+          DELETE FROM bibles;
+          DELETE FROM sqlite_sequence WHERE name IN ('books', 'chapters', 'verses');
+        `);
+      });
+      clearLegacy();
+      existingIds = new Set();
     }
-
-    const clearLegacy = database.transaction(() => {
-      database.exec(`
-        DELETE FROM verses;
-        DELETE FROM chapters;
-        DELETE FROM books;
-        DELETE FROM bibles;
-        DELETE FROM sqlite_sequence WHERE name IN ('books', 'chapters', 'verses');
-      `);
-    });
-    clearLegacy();
   }
 
-  for (const version of DEFAULT_BIBLE_VERSIONS) {
-    importBibleVersion(database, version);
+  const configuredVersions = getConfiguredBibleVersions();
+  let importedAny = false;
+
+  for (const version of configuredVersions) {
+    if (!existingIds.has(version.id)) {
+      importBibleVersion(database, version);
+      importedAny = true;
+    }
   }
 
-  return true;
+  return importedAny;
 }
 
 function closeDb() {

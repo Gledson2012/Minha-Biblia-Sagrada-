@@ -193,6 +193,21 @@ export const bibleApi = {
     return res.data;
   },
 
+  getReferenceRange: async (
+    bookName: string,
+    chapter: number,
+    verseStart: number,
+    verseEnd: number,
+    bibleId?: string
+  ): Promise<ChapterVersesResponse> => {
+    const encodedBook = encodeURIComponent(bookName);
+    const res = await request<ApiSuccessResponse<ChapterVersesResponse>>(
+      `/reference/${encodedBook}/${chapter}/${verseStart}-${verseEnd}`,
+      { bibleId }
+    );
+    return res.data;
+  },
+
   getReferenceChapter: async (
     bookName: string,
     chapter: number,
@@ -226,11 +241,19 @@ export const bibleApi = {
 
   searchVerses: async (
     q: string,
-    options?: { bibleId?: string; limit?: number; offset?: number }
+    options?: {
+      bibleId?: string;
+      bookId?: number;
+      testament?: Testament;
+      limit?: number;
+      offset?: number;
+    }
   ): Promise<{ data: FlatVerse[]; meta: PaginationMeta }> => {
     const res = await request<ApiSuccessResponse<FlatVerse[]>>('/search', {
       q,
       bibleId: options?.bibleId,
+      bookId: options?.bookId,
+      testament: options?.testament,
       limit: options?.limit ?? 20,
       offset: options?.offset ?? 0,
     });

@@ -3,6 +3,8 @@ const { getDb } = require('../database/init');
 const {
   validateQuery,
   bibleIdSchema,
+  bookIdSchema,
+  testamentSchema,
   limitSchema,
   offsetSchema,
   sanitizeFtsQuery,
@@ -30,6 +32,17 @@ const router = express.Router();
  *         schema:
  *           type: string
  *         description: ID da versão bíblica
+ *       - in: query
+ *         name: bookId
+ *         schema:
+ *           type: integer
+ *         description: Filtrar resultados por ID do livro
+ *       - in: query
+ *         name: testament
+ *         schema:
+ *           type: string
+ *           enum: [Antigo Testamento, Novo Testamento]
+ *         description: Filtrar resultados por testamento
  *       - in: query
  *         name: limit
  *         schema:
@@ -90,6 +103,8 @@ router.get('/', (req, res) => {
 
     const { result, errors } = validateQuery(req.query, {
       bibleId: bibleIdSchema,
+      bookId: bookIdSchema,
+      testament: testamentSchema,
       limit: limitSchema,
       offset: offsetSchema
     });
@@ -102,7 +117,7 @@ router.get('/', (req, res) => {
     }
 
     const q = rawQ.trim();
-    const { bibleId, limit = 20, offset = 0 } = result;
+    const { bibleId, bookId, testament, limit = 20, offset = 0 } = result;
     const db = getDb();
 
     let results = [];
@@ -120,12 +135,23 @@ router.get('/', (req, res) => {
           ftsParams.push(bibleId);
         }
 
+        if (bookId) {
+          ftsConditions.push('v.book_id = ?');
+          ftsParams.push(bookId);
+        }
+
+        if (testament) {
+          ftsConditions.push('b.testament = ?');
+          ftsParams.push(testament);
+        }
+
         const ftsWhere = `WHERE ${ftsConditions.join(' AND ')}`;
 
         total = db.prepare(`
           SELECT COUNT(*) as total
           FROM verses v
           INNER JOIN verses_fts vf ON v.id = vf.rowid
+          JOIN books b ON v.book_id = b.id
           ${ftsWhere}
         `).get(...ftsParams).total;
 
@@ -162,11 +188,22 @@ router.get('/', (req, res) => {
         likeParams.push(bibleId);
       }
 
+      if (bookId) {
+        likeConditions.push('v.book_id = ?');
+        likeParams.push(bookId);
+      }
+
+      if (testament) {
+        likeConditions.push('b.testament = ?');
+        likeParams.push(testament);
+      }
+
       const likeWhere = `WHERE ${likeConditions.join(' AND ')}`;
 
       total = db.prepare(`
         SELECT COUNT(*) as total
         FROM verses v
+        JOIN books b ON v.book_id = b.id
         ${likeWhere}
       `).get(...likeParams).total;
 

@@ -1,6 +1,12 @@
 const express = require('express');
 const { getDb } = require('../database/init');
-const { getBookIdByName, parsePositiveInt } = require('../validator');
+const {
+  getBookIdByName,
+  parsePositiveInt,
+  parseVerseRange,
+  validateQuery,
+  bibleIdSchema
+} = require('../validator');
 
 const router = express.Router();
 
@@ -50,8 +56,8 @@ const router = express.Router();
  * @swagger
  * /api/v1/reference/{bookName}/{chapter}/{verse}:
  *   get:
- *     summary: "Busca versículo por referência (nome do livro)"
- *     description: "Busca um versículo específico usando o nome do livro em vez do ID numérico. Suporta nomes com e sem acentos."
+ *     summary: "Busca versículo ou intervalo por referência (nome do livro)"
+ *     description: "Busca um versículo específico (ex: 16) ou um intervalo de versículos (ex: 16-18) usando o nome ou abreviação do livro. Suporta nomes com e sem acentos."
  *     tags: [Reference]
  *     parameters:
  *       - in: path
@@ -70,8 +76,8 @@ const router = express.Router();
  *         name: verse
  *         required: true
  *         schema:
- *           type: integer
- *         description: "Número do versículo"
+ *           type: string
+ *         description: "Número do versículo ou intervalo (ex: 16 ou 16-18)"
  *       - in: query
  *         name: bibleId
  *         schema:
@@ -79,7 +85,7 @@ const router = express.Router();
  *         description: "ID da versão bíblica (opcional)"
  *     responses:
  *       200:
- *         description: "Versículo encontrado"
+ *         description: "Versículo(s) encontrado(s)"
  *         content:
  *           application/json:
  *             schema:
@@ -96,6 +102,10 @@ const router = express.Router();
  *                       type: integer
  *                     verse:
  *                       type: object
+ *                       description: "Retornado quando um único versículo é solicitado"
+ *                     verses:
+ *                       type: array
+ *                       description: "Retornado quando um intervalo (ex: 16-18) é solicitado"
  *       400:
  *         description: "Parâmetros inválidos"
  *         content:
@@ -179,8 +189,18 @@ function resolveBookAndChapter(bookName, chapter, bibleId) {
 // GET /:bookName/:chapter - returns entire chapter
 router.get('/:bookName/:chapter', (req, res) => {
   try {
+    const { result, errors } = validateQuery(req.query, {
+      bibleId: bibleIdSchema
+    });
+    if (errors.length > 0) {
+      return res.status(400).json({
+        status: 'error',
+        error: `Parâmetros inválidos: ${errors.join(', ')}`
+      });
+    }
+
     const { bookName, chapter } = req.params;
-    const { bibleId } = req.query;
+    const { bibleId } = result;
 
     const resolved = resolveBookAndChapter(bookName, chapter, bibleId);
     if (resolved.error) {
@@ -207,7 +227,8 @@ router.get('/:bookName/:chapter', (req, res) => {
           number: book.number,
           name: book.name,
           short_name: book.short_name,
-          testament: book.testament
+          testament: book.testament,
+          chapters_count: book.chapters_count
         },
         chapter: chapterNum,
         verses
@@ -221,11 +242,21 @@ router.get('/:bookName/:chapter', (req, res) => {
   }
 });
 
-// GET /:bookName/:chapter/:verse - returns specific verse
+// GET /:bookName/:chapter/:verse - returns specific verse or range (e.g. 16 or 16-18)
 router.get('/:bookName/:chapter/:verse', (req, res) => {
   try {
+    const { result, errors } = validateQuery(req.query, {
+      bibleId: bibleIdSchema
+    });
+    if (errors.length > 0) {
+      return res.status(400).json({
+        status: 'error',
+        error: `Parâmetros inválidos: ${errors.join(', ')}`
+      });
+    }
+
     const { bookName, chapter, verse } = req.params;
-    const { bibleId } = req.query;
+    const { bibleId } = result;
 
     const resolved = resolveBookAndChapter(bookName, chapter, bibleId);
     if (resolved.error) {
@@ -237,11 +268,45 @@ router.get('/:bookName/:chapter/:verse', (req, res) => {
 
     const { chapterNum, chapterData, book, db } = resolved;
 
-    const verseNum = parsePositiveInt(verse);
-    if (!verseNum) {
+    const parsedRange = parseVerseRange(verse);
+    if (parsedRange.error) {
       return res.status(400).json({
         status: 'error',
-        error: 'Número do versículo inválido'
+        error: parsedRange.error
+      });
+    }
+
+    const bookSummary = {
+      id: book.id,
+      number: book.number,
+      name: book.name,
+      short_name: book.short_name,
+      testament: book.testament,
+      chapters_count: book.chapters_count
+    };
+
+    if (parsedRange.isRange) {
+      const verses = db.prepare(`
+        SELECT number, text
+        FROM verses
+        WHERE chapter_id = ? AND number >= ? AND number <= ?
+        ORDER BY number
+      `).all(chapterData.id, parsedRange.start, parsedRange.end);
+
+      if (verses.length === 0) {
+        return res.status(404).json({
+          status: 'error',
+          error: `Versículos ${parsedRange.start}-${parsedRange.end} não encontrados`
+        });
+      }
+
+      return res.json({
+        status: 'success',
+        data: {
+          book: bookSummary,
+          chapter: chapterNum,
+          verses
+        }
       });
     }
 
@@ -249,25 +314,19 @@ router.get('/:bookName/:chapter/:verse', (req, res) => {
       SELECT number, text
       FROM verses
       WHERE chapter_id = ? AND number = ?
-    `).get(chapterData.id, verseNum);
+    `).get(chapterData.id, parsedRange.start);
 
     if (!verseData) {
       return res.status(404).json({
         status: 'error',
-        error: `Versículo ${verseNum} não encontrado`
+        error: `Versículo ${parsedRange.start} não encontrado`
       });
     }
 
     res.json({
       status: 'success',
       data: {
-        book: {
-          id: book.id,
-          number: book.number,
-          name: book.name,
-          short_name: book.short_name,
-          testament: book.testament
-        },
+        book: bookSummary,
         chapter: chapterNum,
         verse: verseData
       }

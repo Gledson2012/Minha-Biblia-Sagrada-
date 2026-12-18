@@ -50,19 +50,12 @@ export default function SearchScreen() {
       if (parsedRef) {
         try {
           if (parsedRef.verse && parsedRef.verseEnd) {
-            const refChapter = await bibleApi.getReferenceChapter(
+            const rangeRes = await bibleApi.getReferenceRange(
               parsedRef.bookName,
               parsedRef.chapter,
+              parsedRef.verse,
+              parsedRef.verseEnd,
               selectedBibleId
-            );
-            const rangeRes = await bibleApi.getChapterVerses(
-              refChapter.book.id,
-              parsedRef.chapter,
-              {
-                bibleId: selectedBibleId,
-                verse: parsedRef.verse,
-                verseEnd: parsedRef.verseEnd,
-              }
             );
             const mapped: FlatVerse[] = rangeRes.verses.map((v) => ({
               book_id: rangeRes.book.id,
